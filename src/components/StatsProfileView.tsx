@@ -18,9 +18,11 @@ import { TrackedShow, WatchActivityItem } from '../types/tv';
 import {
   getComputedWatchTab,
   formatEpisodeCode,
-  getShowProgress
+  getShowProgress,
+  getEffectiveEpisodes
 } from '../services/tvmaze';
 import { exportBackupJson, WatchDatBackupPayload } from '../services/storage';
+import { useNow } from '../hooks/useNow';
 
 interface StatsProfileViewProps {
   shows: TrackedShow[];
@@ -50,7 +52,7 @@ export const StatsProfileView: React.FC<StatsProfileViewProps> = ({
   onOpenAuthModal
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const now = useMemo(() => new Date(), [shows]);
+  const now = useNow();
 
   // Compute comprehensive TV Time-style stats
   const stats = useMemo(() => {
@@ -75,7 +77,6 @@ export const StatsProfileView: React.FC<StatsProfileViewProps> = ({
 
       if (tab === 'completed') completedShows++;
       if (tab === 'watching' || tab === 'upcoming') activeWatchingShows++;
-      totalAiredAcrossTracked += progress.airedEpisodes;
 
       let showMinutes = 0;
       let showEpCount = 0;
@@ -87,6 +88,12 @@ export const StatsProfileView: React.FC<StatsProfileViewProps> = ({
           showEpCount++;
         }
       }
+
+      const regularWatchedCount = getEffectiveEpisodes(show).filter((ep) =>
+        watchedSet.has(ep.id)
+      ).length;
+      // Dropped/stopped shows keep watched credit without penalizing completion rate for unwatched episodes
+      totalAiredAcrossTracked += tab === 'stopped' ? regularWatchedCount : progress.airedEpisodes;
 
       totalWatchedEpisodes += showEpCount;
       totalMinutesWatched += showMinutes;
@@ -104,6 +111,10 @@ export const StatsProfileView: React.FC<StatsProfileViewProps> = ({
         });
       }
     }
+
+    const visibleActivity = activity.filter(
+      (item) => item.type !== 'deleted_show' && item.episodeId !== -1
+    );
 
     // Break totalMinutesWatched into Months (30d), Days (24h), Hours
     const totalHours = Math.floor(totalMinutesWatched / 60);
@@ -142,9 +153,10 @@ export const StatsProfileView: React.FC<StatsProfileViewProps> = ({
       overallCompletionRate,
       topGenres,
       maxGenreMin,
-      topShowsByTime
+      topShowsByTime,
+      visibleActivity
     };
-  }, [shows, now]);
+  }, [shows, activity, now]);
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -366,13 +378,13 @@ export const StatsProfileView: React.FC<StatsProfileViewProps> = ({
             Recent Episode Check-ins
           </h2>
 
-          {activity.length === 0 ? (
+          {stats.visibleActivity.length === 0 ? (
             <p className="text-xs text-zinc-500 py-6 text-center">
               No recent episode check-ins yet.
             </p>
           ) : (
             <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
-              {activity.slice(0, 15).map((item) => (
+              {stats.visibleActivity.slice(0, 15).map((item) => (
                 <div
                   key={item.id}
                   className="flex items-center justify-between gap-3 p-2.5 rounded-xl bg-zinc-900/70 border border-zinc-800/70 text-xs"

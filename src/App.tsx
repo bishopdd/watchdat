@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef, Suspense, lazy } from 'react';
 import {
   Tv,
   Calendar,
@@ -9,7 +9,8 @@ import {
   Smartphone,
   Sparkles,
   FileArchive,
-  Cloud
+  Cloud,
+  RotateCcw
 } from 'lucide-react';
 import { User } from '@supabase/supabase-js';
 import {
@@ -22,9 +23,11 @@ import {
   fetchShowWithEpisodes,
   fetchTodaySchedule,
   isEpisodeAired,
+  isRegularEpisode,
   getNextEpisodeToWatch,
   getNextUpcomingEpisode,
-  formatEpisodeCode
+  formatEpisodeCode,
+  refreshShowsWithConcurrency
 } from './services/tvmaze';
 import {
   loadTrackedShows,
@@ -34,19 +37,41 @@ import {
   WatchDatBackupPayload
 } from './services/storage';
 import {
+  supabase,
   getCurrentSessionUser,
   pushCloudWatchlist,
-  syncWithCloudSafe
+  syncWithCloudSafe,
+  hasShowsChanged
 } from './services/supabase';
+import { checkAndSendTodayAirNotifications } from './services/notifications';
 import { WatchlistView } from './components/WatchlistView';
-import { UpcomingView } from './components/UpcomingView';
-import { DiscoverView } from './components/DiscoverView';
-import { StatsProfileView } from './components/StatsProfileView';
-import { ShowDetailModal } from './components/ShowDetailModal';
-import { TVTimeImportModal } from './components/TVTimeImportModal';
-import { AuthModal } from './components/AuthModal';
+
+const UpcomingView = lazy(() =>
+  import('./components/UpcomingView').then((m) => ({ default: m.UpcomingView }))
+);
+const DiscoverView = lazy(() =>
+  import('./components/DiscoverView').then((m) => ({ default: m.DiscoverView }))
+);
+const StatsProfileView = lazy(() =>
+  import('./components/StatsProfileView').then((m) => ({ default: m.StatsProfileView }))
+);
+const ShowDetailModal = lazy(() =>
+  import('./components/ShowDetailModal').then((m) => ({ default: m.ShowDetailModal }))
+);
+const TVTimeImportModal = lazy(() =>
+  import('./components/TVTimeImportModal').then((m) => ({ default: m.TVTimeImportModal }))
+);
+const AuthModal = lazy(() =>
+  import('./components/AuthModal').then((m) => ({ default: m.AuthModal }))
+);
 
 type NavPage = 'shows' | 'upcoming' | 'discover' | 'profile';
+
+interface ToastState {
+  message: string;
+  undoLabel?: string;
+  onUndo?: () => void;
+}
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -63,28 +88,37 @@ export function App() {
   const [isLoadingStarter, setIsLoadingStarter] = useState(false);
   const [isTVTimeImportOpen, setIsTVTimeImportOpen] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [isPasswordRecovery, setIsPasswordRecovery] = useState(false);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [isSyncingCloud, setIsSyncingCloud] = useState(false);
   const [isOffline, setIsOffline] = useState(!navigator.onLine);
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
 
   const initialCloudSyncDone = useRef(false);
+  const autoRefreshRan = useRef(false);
   const showsRef = useRef<TrackedShow[]>([]);
   const activityRef = useRef<WatchActivityItem[]>([]);
   showsRef.current = shows;
   activityRef.current = activity;
 
-  const showToast = useCallback((msg: string) => {
-    setToastMessage(msg);
-  }, []);
+  const showToast = useCallback(
+    (msg: string, options?: { undoLabel?: string; onUndo?: () => void }) => {
+      setToast({
+        message: msg,
+        undoLabel: options?.undoLabel,
+        onUndo: options?.onUndo
+      });
+    },
+    []
+  );
 
   useEffect(() => {
-    if (!toastMessage) return;
-    const t = setTimeout(() => setToastMessage(null), 3200);
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), toast.onUndo ? 5000 : 3200);
     return () => clearTimeout(t);
-  }, [toastMessage]);
+  }, [toast]);
 
   // Listen for online/offline & PWA install prompt
   useEffect(() => {
@@ -106,6 +140,22 @@ export function App() {
     };
   }, []);
 
+  // Listen for Supabase auth state changes (token refreshes & password recovery links)
+  useEffect(() => {
+    const {
+      data: { subscription }
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      setCurrentUser(session?.user ?? null);
+      if (event === 'PASSWORD_RECOVERY') {
+        setIsPasswordRecovery(true);
+        setIsAuthModalOpen(true);
+      }
+    });
+    return () => {
+      subscription.unsubscribe();
+    };
+  }, []);
+
   // Load persisted data & perform initial two-way Supabase cloud sync on mount
   useEffect(() => {
     async function init() {
@@ -119,6 +169,7 @@ export function App() {
       setActivity(loadedActivity);
       setIsLoaded(true);
 
+      let latestShows = loadedShows;
       if (sessionUser) {
         setCurrentUser(sessionUser);
         setIsSyncingCloud(true);
@@ -128,6 +179,7 @@ export function App() {
             loadedShows,
             loadedActivity
           );
+          latestShows = mergedShows;
           setShows(mergedShows);
           setActivity(mergedActivity);
           setLastSyncedAt(syncedAt);
@@ -140,9 +192,46 @@ export function App() {
       } else {
         initialCloudSyncDone.current = true;
       }
+
+      checkAndSendTodayAirNotifications(latestShows);
     }
     init();
   }, []);
+
+  // Background stale-schedule auto-refresh (Running/TBA shows older than 24h)
+  useEffect(() => {
+    if (!isLoaded || isOffline || autoRefreshRan.current || shows.length === 0) return;
+    autoRefreshRan.current = true;
+
+    const staleCutoff = Date.now() - 24 * 60 * 60 * 1000;
+    const staleShows = shows
+      .filter(
+        (s) =>
+          s.manualStatus !== 'stopped' &&
+          (s.status === 'Running' ||
+            s.status === 'To Be Determined' ||
+            s.status === 'In Development') &&
+          (s.lastUpdated || 0) < staleCutoff
+      )
+      .slice(0, 15);
+
+    if (staleShows.length === 0) return;
+
+    let cancelled = false;
+    refreshShowsWithConcurrency(staleShows, 3)
+      .then((refreshed) => {
+        if (cancelled) return;
+        const refreshedMap = new Map<number, TrackedShow>();
+        for (const r of refreshed) refreshedMap.set(r.id, r);
+        setShows((prev) => prev.map((s) => refreshedMap.get(s.id) ?? s));
+        checkAndSendTodayAirNotifications(refreshed);
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isLoaded, isOffline, shows]);
 
   // Persist shows locally whenever updated
   useEffect(() => {
@@ -159,7 +248,6 @@ export function App() {
   // Automatic debounced Cloud Sync whenever shows or activity change after initial load
   useEffect(() => {
     if (!isLoaded || !currentUser || isOffline || !initialCloudSyncDone.current) return;
-    // Never blindly push an empty array on startup; syncWithCloudSafe merges safely
     const timer = setTimeout(async () => {
       try {
         setIsSyncingCloud(true);
@@ -168,7 +256,7 @@ export function App() {
           showsRef.current,
           activityRef.current
         );
-        if (mergedShows.length !== showsRef.current.length) {
+        if (hasShowsChanged(showsRef.current, mergedShows)) {
           setShows(mergedShows);
           setActivity(mergedActivity);
         }
@@ -195,9 +283,12 @@ export function App() {
             showsRef.current,
             activityRef.current
           );
-          setShows(mergedShows);
-          setActivity(mergedActivity);
+          if (hasShowsChanged(showsRef.current, mergedShows)) {
+            setShows(mergedShows);
+            setActivity(mergedActivity);
+          }
           setLastSyncedAt(syncedAt);
+          checkAndSendTodayAirNotifications(mergedShows);
         } catch {
           // Ignore
         } finally {
@@ -282,6 +373,7 @@ export function App() {
     let upcomingCount = 0;
 
     for (const s of shows) {
+      if (s.manualStatus === 'stopped') continue;
       if (
         s.manualStatus !== 'watch_later' &&
         getNextEpisodeToWatch(s, now) !== null
@@ -324,39 +416,50 @@ export function App() {
     );
   };
 
-  // Toggle a single episode watched/unwatched
+  // Toggle a single episode watched/unwatched (supports Undo & sync-safe unwatchedEpisodeIds)
   const handleToggleEpisode = (showId: number, episode: TVMazeEpisode) => {
     const targetShow = shows.find((s) => s.id === showId);
     if (!targetShow) return;
 
+    const prevSnapshot = targetShow;
     const watchedSet = new Set(targetShow.watchedEpisodeIds);
+    const unwatchedSet = new Set(targetShow.unwatchedEpisodeIds || []);
     const wasWatched = watchedSet.has(episode.id);
 
     if (wasWatched) {
       watchedSet.delete(episode.id);
+      unwatchedSet.add(episode.id);
     } else {
       watchedSet.add(episode.id);
+      unwatchedSet.delete(episode.id);
     }
 
     const nowTs = Date.now();
+    const shouldAutoResume =
+      !wasWatched &&
+      (targetShow.manualStatus === 'watch_later' || targetShow.manualStatus === 'stopped');
+
     setShows((prev) =>
       prev.map((s) =>
         s.id === showId
           ? {
               ...s,
               watchedEpisodeIds: Array.from(watchedSet),
+              unwatchedEpisodeIds: unwatchedSet.size > 0 ? Array.from(unwatchedSet) : undefined,
               lastWatchedAt: !wasWatched ? nowTs : s.lastWatchedAt,
               lastUpdated: nowTs,
-              manualStatus:
-                !wasWatched && s.manualStatus === 'watch_later' ? 'auto' : s.manualStatus
+              progressUpdatedAt: nowTs,
+              manualStatus: shouldAutoResume ? 'auto' : s.manualStatus
             }
           : s
       )
     );
 
     if (!wasWatched) {
+      const logId = `${showId}-${episode.id}-${nowTs}`;
       const logItem: WatchActivityItem = {
-        id: `${showId}-${episode.id}-${nowTs}`,
+        id: logId,
+        type: 'watched',
         showId,
         showName: targetShow.name,
         showImage: targetShow.image?.medium || null,
@@ -366,28 +469,46 @@ export function App() {
         number: episode.number,
         timestamp: nowTs
       };
-      setActivity((prev) => [logItem, ...prev.slice(0, 149)]);
+      setActivity((prev) => [logItem, ...prev.slice(0, 199)]);
       showToast(
-        `Watched ${targetShow.name} ${formatEpisodeCode(episode.season, episode.number)}`
+        `Watched ${targetShow.name} ${formatEpisodeCode(episode.season, episode.number)}`,
+        {
+          undoLabel: 'Undo',
+          onUndo: () => {
+            const undoTs = Date.now();
+            setShows((prev) =>
+              prev.map((s) =>
+                s.id === showId
+                  ? { ...prevSnapshot, lastUpdated: undoTs, progressUpdatedAt: undoTs }
+                  : s
+              )
+            );
+            setActivity((prev) => prev.filter((item) => item.id !== logId));
+            setToast(null);
+          }
+        }
       );
     }
   };
 
-  // Mark an episode and all prior aired episodes as watched
+  // Mark an episode and all prior aired regular episodes as watched
   const handleMarkUpToEpisode = (showId: number, targetEpisode: TVMazeEpisode) => {
     const targetShow = shows.find((s) => s.id === showId);
     if (!targetShow) return;
 
     const watchedSet = new Set(targetShow.watchedEpisodeIds);
+    const unwatchedSet = new Set(targetShow.unwatchedEpisodeIds || []);
     let newlyAdded = 0;
 
     for (const ep of targetShow.episodes) {
+      if (!isRegularEpisode(ep) && ep.id !== targetEpisode.id) continue;
       const isUpTo =
         ep.season < targetEpisode.season ||
         (ep.season === targetEpisode.season &&
           (ep.number ?? 0) <= (targetEpisode.number ?? 0));
       if (isUpTo && !watchedSet.has(ep.id)) {
         watchedSet.add(ep.id);
+        unwatchedSet.delete(ep.id);
         newlyAdded++;
       }
     }
@@ -399,9 +520,14 @@ export function App() {
           ? {
               ...s,
               watchedEpisodeIds: Array.from(watchedSet),
+              unwatchedEpisodeIds: unwatchedSet.size > 0 ? Array.from(unwatchedSet) : undefined,
               lastWatchedAt: nowTs,
               lastUpdated: nowTs,
-              manualStatus: s.manualStatus === 'watch_later' ? 'auto' : s.manualStatus
+              progressUpdatedAt: nowTs,
+              manualStatus:
+                s.manualStatus === 'watch_later' || s.manualStatus === 'stopped'
+                  ? 'auto'
+                  : s.manualStatus
             }
           : s
       )
@@ -415,19 +541,25 @@ export function App() {
     );
   };
 
-  // Mark or unmark an entire season
+  // Mark or unmark an entire season (or Specials when seasonNumber === 0)
   const handleToggleSeason = (showId: number, seasonNumber: number, markWatched: boolean) => {
     const targetShow = shows.find((s) => s.id === showId);
     if (!targetShow) return;
 
     const watchedSet = new Set(targetShow.watchedEpisodeIds);
-    const seasonEps = targetShow.episodes.filter((ep) => ep.season === seasonNumber);
+    const unwatchedSet = new Set(targetShow.unwatchedEpisodeIds || []);
+    const seasonEps =
+      seasonNumber === 0
+        ? targetShow.episodes.filter((ep) => !isRegularEpisode(ep))
+        : targetShow.episodes.filter((ep) => ep.season === seasonNumber && isRegularEpisode(ep));
 
     for (const ep of seasonEps) {
       if (markWatched) {
         watchedSet.add(ep.id);
+        unwatchedSet.delete(ep.id);
       } else {
         watchedSet.delete(ep.id);
+        unwatchedSet.add(ep.id);
       }
     }
 
@@ -438,32 +570,42 @@ export function App() {
           ? {
               ...s,
               watchedEpisodeIds: Array.from(watchedSet),
+              unwatchedEpisodeIds: unwatchedSet.size > 0 ? Array.from(unwatchedSet) : undefined,
               lastWatchedAt: markWatched ? nowTs : s.lastWatchedAt,
               lastUpdated: nowTs,
+              progressUpdatedAt: nowTs,
               manualStatus:
-                markWatched && s.manualStatus === 'watch_later' ? 'auto' : s.manualStatus
+                markWatched &&
+                (s.manualStatus === 'watch_later' || s.manualStatus === 'stopped')
+                  ? 'auto'
+                  : s.manualStatus
             }
           : s
       )
     );
 
+    const seasonLabel = seasonNumber === 0 ? 'Specials' : `Season ${seasonNumber}`;
     showToast(
       markWatched
-        ? `Marked Season ${seasonNumber} of ${targetShow.name} watched`
-        : `Unmarked Season ${seasonNumber} of ${targetShow.name}`
+        ? `Marked ${seasonLabel} of ${targetShow.name} watched`
+        : `Unmarked ${seasonLabel} of ${targetShow.name}`
     );
   };
 
-  // Mark all aired episodes of a show watched
+  // Mark all aired regular episodes of a show watched
   const handleMarkAllAired = (showId: number) => {
     const targetShow = shows.find((s) => s.id === showId);
     if (!targetShow) return;
 
     const now = new Date();
     const watchedSet = new Set(targetShow.watchedEpisodeIds);
-    for (const ep of targetShow.episodes) {
+    const unwatchedSet = new Set(targetShow.unwatchedEpisodeIds || []);
+    const regularEps = targetShow.episodes.filter(isRegularEpisode);
+    const source = regularEps.length > 0 ? regularEps : targetShow.episodes;
+    for (const ep of source) {
       if (isEpisodeAired(ep, now)) {
         watchedSet.add(ep.id);
+        unwatchedSet.delete(ep.id);
       }
     }
 
@@ -474,8 +616,10 @@ export function App() {
           ? {
               ...s,
               watchedEpisodeIds: Array.from(watchedSet),
+              unwatchedEpisodeIds: unwatchedSet.size > 0 ? Array.from(unwatchedSet) : undefined,
               lastWatchedAt: nowTs,
               lastUpdated: nowTs,
+              progressUpdatedAt: nowTs,
               manualStatus: 'auto'
             }
           : s
@@ -500,7 +644,9 @@ export function App() {
       showToast(
         updates.manualStatus === 'watch_later'
           ? `Moved "${targetShow.name}" to Watch Later`
-          : `Moved "${targetShow.name}" out of Watch Later`
+          : updates.manualStatus === 'stopped'
+          ? `Moved "${targetShow.name}" to Stopped`
+          : `Moved "${targetShow.name}" back to active list`
       );
     }
   };
@@ -523,38 +669,71 @@ export function App() {
     showToast(`Synced latest episode schedule for ${updated.name}`);
   };
 
-  // Refresh all tracked shows
+  // Silent synopsis hydration when opening a cloud-synced show whose summaries were compacted
+  const handleHydrateShow = useCallback(async (showId: number) => {
+    const existing = showsRef.current.find((s) => s.id === showId);
+    if (!existing) return;
+    try {
+      const updated = await fetchShowWithEpisodes(showId, existing, existing.manualStatus);
+      setShows((prev) => prev.map((s) => (s.id === showId ? updated : s)));
+    } catch {
+      // Ignore silent background hydration error
+    }
+  }, []);
+
+  // Refresh all tracked shows (bounded concurrency + 429 retry)
   const handleRefreshAll = async () => {
     if (shows.length === 0) return;
     setIsRefreshingAll(true);
     try {
-      const updatedList = await Promise.all(
-        shows.map(async (s) => {
-          try {
-            return await fetchShowWithEpisodes(s.id, s, s.manualStatus);
-          } catch {
-            return s;
-          }
-        })
-      );
+      const updatedList = await refreshShowsWithConcurrency(shows, 4);
       setShows(updatedList);
+      checkAndSendTodayAirNotifications(updatedList);
       showToast('Synced all show schedules with TVMaze');
     } finally {
       setIsRefreshingAll(false);
     }
   };
 
-  // Remove a show from watchlist
+  // Remove a show from watchlist (writes deletion tombstone so cloud sync doesn't resurrect it)
   const handleRemoveShow = async (showId: number) => {
     const target = shows.find((s) => s.id === showId);
     const nextShows = shows.filter((s) => s.id !== showId);
+    const deletedAt = Date.now();
+    const tombstone: WatchActivityItem = {
+      id: `deleted-show-${showId}`,
+      type: 'deleted_show',
+      showId,
+      showName: target?.name || `Show #${showId}`,
+      showImage: null,
+      episodeId: -1,
+      episodeTitle: 'Removed from library',
+      season: 0,
+      number: 0,
+      timestamp: deletedAt
+    };
+    const nextActivity = [
+      tombstone,
+      ...activity.filter((a) => a.id !== tombstone.id)
+    ];
+
     setShows(nextShows);
+    setActivity(nextActivity);
+
     if (target) {
-      showToast(`Removed "${target.name}" from your library`);
+      showToast(`Removed "${target.name}" from your library`, {
+        undoLabel: 'Undo',
+        onUndo: () => {
+          const restoredShow = { ...target, lastUpdated: Date.now() };
+          setShows((prev) => [restoredShow, ...prev.filter((s) => s.id !== showId)]);
+          setActivity((prev) => prev.filter((a) => a.id !== tombstone.id));
+          setToast(null);
+        }
+      });
     }
     if (currentUser && !isOffline) {
       try {
-        const ts = await pushCloudWatchlist(currentUser.id, nextShows, activity);
+        const ts = await pushCloudWatchlist(currentUser.id, nextShows, nextActivity);
         setLastSyncedAt(ts);
       } catch {
         // Ignore
@@ -646,9 +825,9 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#0b0c10] text-zinc-100 pb-24 sm:pb-12 flex flex-col">
+    <div className="min-h-screen bg-[#0b0c10] text-zinc-100 pb-[calc(6rem+env(safe-area-inset-bottom))] sm:pb-12 flex flex-col">
       {/* Top Header */}
-      <header className="sticky top-0 z-30 bg-[#0b0c10]/90 backdrop-blur-md border-b border-zinc-800/80">
+      <header className="sticky top-0 z-30 bg-[#0b0c10]/90 backdrop-blur-md border-b border-zinc-800/80 pt-[env(safe-area-inset-top)]">
         <div className="max-w-6xl mx-auto px-4 h-16 flex items-center justify-between gap-4">
           {/* Brand Logo */}
           <div
@@ -827,44 +1006,53 @@ export function App() {
           />
         )}
 
-        {activePage === 'upcoming' && (
-          <UpcomingView
-            shows={shows}
-            onSelectShow={(s) => setSelectedShowId(s.id)}
-            onRefreshAll={handleRefreshAll}
-            isRefreshingAll={isRefreshingAll}
-            onGoToDiscover={() => setActivePage('discover')}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div className="py-16 text-center text-xs font-semibold text-zinc-500">
+              Loading view...
+            </div>
+          }
+        >
+          {activePage === 'upcoming' && (
+            <UpcomingView
+              shows={shows}
+              onSelectShow={(s) => setSelectedShowId(s.id)}
+              onRefreshAll={handleRefreshAll}
+              isRefreshingAll={isRefreshingAll}
+              onGoToDiscover={() => setActivePage('discover')}
+              onToast={showToast}
+            />
+          )}
 
-        {activePage === 'discover' && (
-          <DiscoverView
-            trackedShows={shows}
-            onAddShow={handleAddShow}
-            onToggleWatchLater={handleToggleWatchLater}
-            onSelectTrackedShow={(s) => setSelectedShowId(s.id)}
-          />
-        )}
+          {activePage === 'discover' && (
+            <DiscoverView
+              trackedShows={shows}
+              onAddShow={handleAddShow}
+              onToggleWatchLater={handleToggleWatchLater}
+              onSelectTrackedShow={(s) => setSelectedShowId(s.id)}
+            />
+          )}
 
-        {activePage === 'profile' && (
-          <StatsProfileView
-            shows={shows}
-            activity={activity}
-            onSelectShow={(s) => setSelectedShowId(s.id)}
-            onImportBackup={handleImportBackup}
-            onRefreshAll={handleRefreshAll}
-            isRefreshingAll={isRefreshingAll}
-            canInstallPwa={Boolean(deferredPrompt)}
-            onInstallPwa={handleInstallPwa}
-            onOpenTVTimeImport={() => setIsTVTimeImportOpen(true)}
-            userEmail={currentUser?.email || null}
-            onOpenAuthModal={() => setIsAuthModalOpen(true)}
-          />
-        )}
+          {activePage === 'profile' && (
+            <StatsProfileView
+              shows={shows}
+              activity={activity}
+              onSelectShow={(s) => setSelectedShowId(s.id)}
+              onImportBackup={handleImportBackup}
+              onRefreshAll={handleRefreshAll}
+              isRefreshingAll={isRefreshingAll}
+              canInstallPwa={Boolean(deferredPrompt)}
+              onInstallPwa={handleInstallPwa}
+              onOpenTVTimeImport={() => setIsTVTimeImportOpen(true)}
+              userEmail={currentUser?.email || null}
+              onOpenAuthModal={() => setIsAuthModalOpen(true)}
+            />
+          )}
+        </Suspense>
       </main>
 
       {/* Mobile Bottom Navigation Bar (TV Time App Style) */}
-      <nav className="sm:hidden fixed bottom-0 inset-x-0 z-30 bg-[#0e1017]/95 backdrop-blur-lg border-t border-zinc-800/90 px-2 py-1.5 flex items-center justify-around">
+      <nav className="sm:hidden fixed bottom-0 inset-x-0 z-30 bg-[#0e1017]/95 backdrop-blur-lg border-t border-zinc-800/90 px-2 pt-1.5 pb-[calc(0.375rem+env(safe-area-inset-bottom))] flex items-center justify-around">
         <button
           onClick={() => setActivePage('shows')}
           className={`flex flex-col items-center gap-0.5 py-1 px-3 rounded-xl text-[11px] font-bold transition ${
@@ -920,61 +1108,84 @@ export function App() {
         </button>
       </nav>
 
-      {/* Show Details & Episode Check-off Modal */}
-      {selectedShow && (
-        <ShowDetailModal
-          show={selectedShow}
-          onClose={() => setSelectedShowId(null)}
-          onToggleEpisode={handleToggleEpisode}
-          onMarkUpToEpisode={handleMarkUpToEpisode}
-          onToggleSeason={handleToggleSeason}
-          onMarkAllAired={handleMarkAllAired}
-          onUpdateShowMeta={handleUpdateShowMeta}
-          onRefreshShow={handleRefreshShow}
-          onRemoveShow={handleRemoveShow}
-        />
-      )}
+      {/* Lazy Modals */}
+      <Suspense fallback={null}>
+        {/* Show Details & Episode Check-off Modal */}
+        {selectedShow && (
+          <ShowDetailModal
+            show={selectedShow}
+            onClose={() => setSelectedShowId(null)}
+            onToggleEpisode={handleToggleEpisode}
+            onMarkUpToEpisode={handleMarkUpToEpisode}
+            onToggleSeason={handleToggleSeason}
+            onMarkAllAired={handleMarkAllAired}
+            onUpdateShowMeta={handleUpdateShowMeta}
+            onRefreshShow={handleRefreshShow}
+            onHydrateShowIfNeeded={handleHydrateShow}
+            onRemoveShow={handleRemoveShow}
+          />
+        )}
 
-      {/* TV Time History Importer Modal */}
-      {isTVTimeImportOpen && (
-        <TVTimeImportModal
-          existingShows={shows}
-          existingActivity={activity}
-          onClose={() => setIsTVTimeImportOpen(false)}
-          onImportComplete={(mergedShows, mergedActivity, importedCount) => {
-            setShows(mergedShows);
-            setActivity(mergedActivity);
-            setIsTVTimeImportOpen(false);
-            setActivePage('shows');
-            showToast(`Successfully imported ${importedCount} shows from TV Time!`);
-          }}
-        />
-      )}
+        {/* TV Time History Importer Modal */}
+        {isTVTimeImportOpen && (
+          <TVTimeImportModal
+            existingShows={shows}
+            existingActivity={activity}
+            onClose={() => setIsTVTimeImportOpen(false)}
+            onImportComplete={(mergedShows, mergedActivity, importedCount) => {
+              setShows(mergedShows);
+              setActivity(mergedActivity);
+              setIsTVTimeImportOpen(false);
+              setActivePage('shows');
+              showToast(`Successfully imported ${importedCount} shows from TV Time!`);
+            }}
+          />
+        )}
 
-      {/* Cloud Login & Sync Modal */}
-      {isAuthModalOpen && (
-        <AuthModal
-          user={currentUser}
-          lastSyncedAt={lastSyncedAt}
-          isSyncing={isSyncingCloud}
-          onClose={() => setIsAuthModalOpen(false)}
-          onAuthSuccess={handleAuthSuccess}
-          onSignOutSuccess={() => {
-            setCurrentUser(null);
-            setLastSyncedAt(null);
-            setIsAuthModalOpen(false);
-            showToast('Signed out of cloud account (your local shows are still saved).');
-          }}
-          onManualSync={handleManualCloudSync}
-        />
-      )}
+        {/* Cloud Login & Sync Modal */}
+        {isAuthModalOpen && (
+          <AuthModal
+            user={currentUser}
+            lastSyncedAt={lastSyncedAt}
+            isSyncing={isSyncingCloud}
+            isPasswordRecovery={isPasswordRecovery}
+            onPasswordRecoveryComplete={() => {
+              setIsPasswordRecovery(false);
+              setIsAuthModalOpen(false);
+              showToast('Password updated and account signed in!');
+            }}
+            onClose={() => {
+              setIsPasswordRecovery(false);
+              setIsAuthModalOpen(false);
+            }}
+            onAuthSuccess={handleAuthSuccess}
+            onSignOutSuccess={() => {
+              setCurrentUser(null);
+              setLastSyncedAt(null);
+              setIsAuthModalOpen(false);
+              showToast('Signed out of cloud account (your local shows are still saved).');
+            }}
+            onManualSync={handleManualCloudSync}
+          />
+        )}
+      </Suspense>
 
       {/* Toast Feedback */}
-      {toastMessage && (
-        <div className="fixed bottom-20 sm:bottom-6 right-4 left-4 sm:left-auto z-50 flex justify-center sm:justify-end pointer-events-none">
-          <div className="bg-zinc-900/95 border border-amber-400/40 text-white px-4 py-2.5 rounded-2xl shadow-2xl flex items-center gap-2 text-xs sm:text-sm font-semibold pointer-events-auto">
+      {toast && (
+        <div className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom))] sm:bottom-6 right-4 left-4 sm:left-auto z-50 flex justify-center sm:justify-end pointer-events-none">
+          <div className="bg-zinc-900/95 border border-amber-400/40 text-white px-4 py-2.5 rounded-2xl shadow-2xl flex items-center gap-2.5 text-xs sm:text-sm font-semibold pointer-events-auto">
             <Sparkles className="w-4 h-4 text-amber-400 flex-shrink-0" />
-            <span>{toastMessage}</span>
+            <span>{toast.message}</span>
+            {toast.onUndo && (
+              <button
+                type="button"
+                onClick={toast.onUndo}
+                className="ml-1 px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 font-extrabold text-xs flex items-center gap-1 transition cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                {toast.undoLabel || 'Undo'}
+              </button>
+            )}
           </div>
         </div>
       )}

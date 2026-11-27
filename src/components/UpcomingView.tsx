@@ -6,17 +6,29 @@ import {
   ChevronLeft,
   ChevronRight,
   Bell,
+  BellRing,
   Sparkles,
   ListFilter,
-  RefreshCw
+  RefreshCw,
+  CalendarPlus
 } from 'lucide-react';
 import { TrackedShow, TVMazeEpisode } from '../types/tv';
 import {
+  getEffectiveEpisodes,
   getEpisodeAirDate,
   formatEpisodeCode,
   formatAirDateCountdown,
   CountdownInfo
 } from '../services/tvmaze';
+import {
+  isAirRemindersEnabled,
+  setAirRemindersEnabled,
+  enableAirDateReminders,
+  checkAndSendTodayAirNotifications,
+  exportUpcomingIcsCalendar,
+  isWebNotificationSupported
+} from '../services/notifications';
+import { useNow } from '../hooks/useNow';
 
 interface UpcomingViewProps {
   shows: TrackedShow[];
@@ -24,6 +36,7 @@ interface UpcomingViewProps {
   onRefreshAll: () => Promise<void>;
   isRefreshingAll: boolean;
   onGoToDiscover: () => void;
+  onToast?: (message: string) => void;
 }
 
 interface ScheduledEpisodeEntry {
@@ -39,28 +52,31 @@ export const UpcomingView: React.FC<UpcomingViewProps> = ({
   onSelectShow,
   onRefreshAll,
   isRefreshingAll,
-  onGoToDiscover
+  onGoToDiscover,
+  onToast
 }) => {
   const [viewMode, setViewMode] = useState<'timeline' | 'calendar'>('timeline');
   const [onlyNextPerShow, setOnlyNextPerShow] = useState<boolean>(false);
+  const [remindersEnabled, setRemindersEnabled] = useState<boolean>(() => isAirRemindersEnabled());
 
-  const now = useMemo(() => new Date(), [shows]);
+  const now = useNow();
   const [calMonth, setCalMonth] = useState<Date>(
     () => new Date(now.getFullYear(), now.getMonth(), 1)
   );
 
-  // Gather all future episodes across tracked shows
+  // Gather all future episodes across active/watch_later tracked shows (exclude stopped)
   const upcomingEntries = useMemo(() => {
     const entries: ScheduledEpisodeEntry[] = [];
+    const startOfTodayTs = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
 
     for (const show of shows) {
-      const futureEps = show.episodes
+      if (show.manualStatus === 'stopped') continue;
+
+      const futureEps = getEffectiveEpisodes(show)
         .map((ep) => ({ ep, airDate: getEpisodeAirDate(ep) }))
         .filter(
           (item): item is { ep: TVMazeEpisode; airDate: Date } =>
-            item.airDate !== null &&
-            item.airDate.getTime() >=
-              new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+            item.airDate !== null && item.airDate.getTime() >= startOfTodayTs
         )
         .sort((a, b) => a.airDate.getTime() - b.airDate.getTime());
 
@@ -87,6 +103,7 @@ export const UpcomingView: React.FC<UpcomingViewProps> = ({
     const showsWithFutureEp = new Set(upcomingEntries.map((e) => e.show.id));
     return shows.filter(
       (s) =>
+        s.manualStatus !== 'stopped' &&
         !showsWithFutureEp.has(s.id) &&
         (s.status === 'Running' ||
           s.status === 'To Be Determined' ||
@@ -130,10 +147,11 @@ export const UpcomingView: React.FC<UpcomingViewProps> = ({
       cells.push({ date: null, dayNum: null, isToday: false, episodes: [] });
     }
 
-    // Collect all episodes in this month across all tracked shows (including already aired earlier in the month)
+    // Collect all episodes in this month across active tracked shows (exclude stopped)
     const monthEpisodes: ScheduledEpisodeEntry[] = [];
     for (const show of shows) {
-      for (const ep of show.episodes) {
+      if (show.manualStatus === 'stopped') continue;
+      for (const ep of getEffectiveEpisodes(show)) {
         const d = getEpisodeAirDate(ep);
         if (d && d.getFullYear() === year && d.getMonth() === month) {
           const countdown = formatAirDateCountdown(ep, now) || {
@@ -258,6 +276,67 @@ export const UpcomingView: React.FC<UpcomingViewProps> = ({
               Calendar
             </button>
           </div>
+
+          {isWebNotificationSupported() && (
+            <button
+              onClick={async () => {
+                if (remindersEnabled) {
+                  setAirRemindersEnabled(false);
+                  setRemindersEnabled(false);
+                  onToast?.('Air date reminders disabled.');
+                } else {
+                  const res = await enableAirDateReminders();
+                  setRemindersEnabled(res.enabled);
+                  if (res.enabled) {
+                    const sent = checkAndSendTodayAirNotifications(shows, now);
+                    onToast?.(
+                      sent > 0
+                        ? `Air date reminders enabled (${sent} airing today notified).`
+                        : 'Air date reminders enabled for episodes airing today!'
+                    );
+                  } else {
+                    onToast?.(
+                      res.permission === 'denied'
+                        ? 'Browser notification permission is blocked in site settings.'
+                        : 'Notifications are not supported on this device.'
+                    );
+                  }
+                }
+              }}
+              title="Toggle browser notifications for episodes airing today"
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold border flex items-center gap-1.5 transition cursor-pointer ${
+                remindersEnabled
+                  ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                  : 'bg-zinc-900 border-zinc-800 text-zinc-300 hover:bg-zinc-800'
+              }`}
+            >
+              {remindersEnabled ? (
+                <BellRing className="w-3.5 h-3.5 text-emerald-400" />
+              ) : (
+                <Bell className="w-3.5 h-3.5" />
+              )}
+              <span className="hidden sm:inline">
+                {remindersEnabled ? 'Reminders On' : 'Air Reminders'}
+              </span>
+            </button>
+          )}
+
+          <button
+            onClick={() => {
+              const count = exportUpcomingIcsCalendar(shows, now);
+              onToast?.(
+                count > 0
+                  ? `Exported ${count} upcoming ${count === 1 ? 'episode' : 'episodes'} to watchdat-upcoming.ics`
+                  : 'No confirmed future air dates to export right now.'
+              );
+            }}
+            disabled={upcomingEntries.length === 0}
+            title="Download .ics calendar file for Apple Calendar, Google Calendar, or Outlook"
+            className="px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-semibold text-zinc-300 flex items-center gap-1.5 transition disabled:opacity-50 cursor-pointer"
+          >
+            <CalendarPlus className="w-3.5 h-3.5 text-sky-400" />
+            <span className="hidden sm:inline">Export .ics</span>
+          </button>
 
           <button
             onClick={onRefreshAll}

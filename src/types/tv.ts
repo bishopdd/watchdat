@@ -60,7 +60,7 @@ export interface TVMazeRawShow {
 
 export type ManualWatchStatus = 'auto' | 'watch_later' | 'stopped';
 
-export type WatchlistTab = 'watching' | 'upcoming' | 'watch_later' | 'completed' | 'all';
+export type WatchlistTab = 'watching' | 'upcoming' | 'watch_later' | 'completed' | 'stopped' | 'all';
 
 export interface TrackedShow {
   id: number;
@@ -81,6 +81,7 @@ export interface TrackedShow {
   rating: number | null;
   manualStatus: ManualWatchStatus;
   watchedEpisodeIds: number[];
+  unwatchedEpisodeIds?: number[];
   episodes: TVMazeEpisode[];
   userRating?: number; // 1-5 stars
   userNotes?: string;
@@ -88,10 +89,12 @@ export interface TrackedShow {
   addedAt: number;
   lastUpdated: number;
   lastWatchedAt?: number;
+  progressUpdatedAt?: number;
 }
 
 export interface WatchActivityItem {
   id: string;
+  type?: 'watched' | 'deleted_show';
   showId: number;
   showName: string;
   showImage: string | null;

@@ -7,9 +7,17 @@ const STORE_ACTIVITY = 'watch_activity';
 const LS_FALLBACK_SHOWS = 'watchdat_shows_v1';
 const LS_FALLBACK_ACTIVITY = 'watchdat_activity_v1';
 
+let sharedDbPromise: Promise<IDBDatabase> | null = null;
+let lsBackupTimer: ReturnType<typeof setTimeout> | null = null;
+
 function openDBWithTimeout(timeoutMs = 1500): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
+  if (sharedDbPromise) {
+    return sharedDbPromise;
+  }
+
+  sharedDbPromise = new Promise<IDBDatabase>((resolve, reject) => {
     if (typeof indexedDB === 'undefined') {
+      sharedDbPromise = null;
       reject(new Error('IndexedDB not supported'));
       return;
     }
@@ -18,6 +26,7 @@ function openDBWithTimeout(timeoutMs = 1500): Promise<IDBDatabase> {
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
+        sharedDbPromise = null;
         reject(new Error('IndexedDB open timed out'));
       }
     }, timeoutMs);
@@ -34,18 +43,31 @@ function openDBWithTimeout(timeoutMs = 1500): Promise<IDBDatabase> {
         }
       };
       req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          sharedDbPromise = null;
+        };
+        db.onerror = () => {
+          sharedDbPromise = null;
+        };
+        db.onversionchange = () => {
+          db.close();
+          sharedDbPromise = null;
+        };
+
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          resolve(req.result);
+          resolve(db);
         } else {
-          req.result.close();
+          db.close();
         }
       };
       req.onerror = () => {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          sharedDbPromise = null;
           reject(req.error);
         }
       };
@@ -53,6 +75,7 @@ function openDBWithTimeout(timeoutMs = 1500): Promise<IDBDatabase> {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
+          sharedDbPromise = null;
           reject(new Error('IndexedDB blocked'));
         }
       };
@@ -60,10 +83,32 @@ function openDBWithTimeout(timeoutMs = 1500): Promise<IDBDatabase> {
       if (!settled) {
         settled = true;
         clearTimeout(timer);
+        sharedDbPromise = null;
         reject(err);
       }
     }
   });
+
+  return sharedDbPromise;
+}
+
+function compactShowsForLocalStorage(shows: TrackedShow[]): TrackedShow[] {
+  return shows.map((s) => ({
+    ...s,
+    episodes: (s.episodes || []).map((ep) => ({
+      id: ep.id,
+      name: ep.name,
+      season: ep.season,
+      number: ep.number,
+      type: ep.type,
+      airdate: ep.airdate,
+      airtime: ep.airtime,
+      airstamp: ep.airstamp,
+      runtime: ep.runtime,
+      image: ep.image,
+      summary: null
+    }))
+  }));
 }
 
 export async function loadTrackedShows(): Promise<TrackedShow[]> {
@@ -83,11 +128,9 @@ export async function loadTrackedShows(): Promise<TrackedShow[]> {
       const req = store.getAll();
       req.onsuccess = () => {
         const result = (req.result as TrackedShow[]) || [];
-        db.close();
         resolve(result.length >= lsShows.length ? result : lsShows);
       };
       req.onerror = () => {
-        db.close();
         resolve(lsShows);
       };
     });
@@ -97,12 +140,8 @@ export async function loadTrackedShows(): Promise<TrackedShow[]> {
 }
 
 export async function saveTrackedShows(shows: TrackedShow[]): Promise<void> {
-  try {
-    localStorage.setItem(LS_FALLBACK_SHOWS, JSON.stringify(shows));
-  } catch {
-    // Ignore quota errors if very large
-  }
-
+  // Write full show objects to IndexedDB first, off the localStorage synchronous path
+  let idbSaved = false;
   try {
     const db = await openDBWithTimeout();
     await new Promise<void>((resolve, reject) => {
@@ -112,17 +151,30 @@ export async function saveTrackedShows(shows: TrackedShow[]): Promise<void> {
       for (const show of shows) {
         store.put(show);
       }
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        reject(tx.error);
-      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
     });
+    idbSaved = true;
   } catch {
-    // Ignore IDB failure on iOS Private Mode
+    // Fallback below handles iOS Private Mode or restricted IDB
+  }
+
+  // Defer compacted localStorage write so large libraries never block episode-tap frames or exceed 5 MB quota
+  if (lsBackupTimer) {
+    clearTimeout(lsBackupTimer);
+  }
+  const writeLocalStorageFallback = () => {
+    try {
+      localStorage.setItem(LS_FALLBACK_SHOWS, JSON.stringify(compactShowsForLocalStorage(shows)));
+    } catch {
+      // Ignore quota errors if very large
+    }
+  };
+
+  if (idbSaved) {
+    lsBackupTimer = setTimeout(writeLocalStorageFallback, 0);
+  } else {
+    writeLocalStorageFallback();
   }
 }
 
@@ -145,11 +197,9 @@ export async function loadWatchActivity(): Promise<WatchActivityItem[]> {
         const items = ((req.result as WatchActivityItem[]) || []).sort(
           (a, b) => b.timestamp - a.timestamp
         );
-        db.close();
         resolve(items.length >= lsActivity.length ? items : lsActivity);
       };
       req.onerror = () => {
-        db.close();
         resolve(lsActivity);
       };
     });
@@ -159,9 +209,15 @@ export async function loadWatchActivity(): Promise<WatchActivityItem[]> {
 }
 
 export async function saveWatchActivity(items: WatchActivityItem[]): Promise<void> {
-  const trimmed = items
+  const watchItems = items
+    .filter((i) => i.type !== 'deleted_show' && i.episodeId !== -1)
     .sort((a, b) => b.timestamp - a.timestamp)
     .slice(0, 150);
+  const tombstones = items
+    .filter((i) => i.type === 'deleted_show' || i.episodeId === -1)
+    .sort((a, b) => b.timestamp - a.timestamp)
+    .slice(0, 50);
+  const trimmed = [...watchItems, ...tombstones].sort((a, b) => b.timestamp - a.timestamp);
 
   try {
     localStorage.setItem(LS_FALLBACK_ACTIVITY, JSON.stringify(trimmed));
@@ -178,14 +234,8 @@ export async function saveWatchActivity(items: WatchActivityItem[]): Promise<voi
       for (const item of trimmed) {
         store.put(item);
       }
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => {
-        db.close();
-        reject(tx.error);
-      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
     });
   } catch {
     // Fallback already saved in localStorage

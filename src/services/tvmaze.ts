@@ -52,12 +52,21 @@ export function sortEpisodes(episodes: TVMazeEpisode[]): TVMazeEpisode[] {
   });
 }
 
+export function isRegularEpisode(ep: TVMazeEpisode): boolean {
+  return (ep.season ?? 0) > 0 && ep.number != null && ep.type !== 'insignificant_special';
+}
+
+export function getEffectiveEpisodes(show: TrackedShow): TVMazeEpisode[] {
+  const regular = show.episodes.filter(isRegularEpisode);
+  return regular.length > 0 ? regular : show.episodes;
+}
+
 export function getNextEpisodeToWatch(
   show: TrackedShow,
   now: Date = new Date()
 ): TVMazeEpisode | null {
   const watchedSet = new Set(show.watchedEpisodeIds);
-  const sorted = sortEpisodes(show.episodes);
+  const sorted = sortEpisodes(getEffectiveEpisodes(show));
   for (const ep of sorted) {
     if (isEpisodeAired(ep, now) && !watchedSet.has(ep.id)) {
       return ep;
@@ -68,7 +77,7 @@ export function getNextEpisodeToWatch(
 
 export function getFirstUnwatchedEpisodeAny(show: TrackedShow): TVMazeEpisode | null {
   const watchedSet = new Set(show.watchedEpisodeIds);
-  const sorted = sortEpisodes(show.episodes);
+  const sorted = sortEpisodes(getEffectiveEpisodes(show));
   for (const ep of sorted) {
     if (!watchedSet.has(ep.id)) {
       return ep;
@@ -81,7 +90,7 @@ export function getNextUpcomingEpisode(
   show: TrackedShow,
   now: Date = new Date()
 ): TVMazeEpisode | null {
-  const futureEpisodes = show.episodes
+  const futureEpisodes = getEffectiveEpisodes(show)
     .map((ep) => ({ ep, date: getEpisodeAirDate(ep) }))
     .filter((item): item is { ep: TVMazeEpisode; date: Date } => {
       return item.date !== null && item.date.getTime() > now.getTime();
@@ -93,11 +102,12 @@ export function getNextUpcomingEpisode(
 
 export function getShowProgress(show: TrackedShow, now: Date = new Date()) {
   const watchedSet = new Set(show.watchedEpisodeIds);
-  const totalEpisodes = show.episodes.length;
-  const airedEpisodesList = show.episodes.filter((ep) => isEpisodeAired(ep, now));
+  const effectiveEpisodes = getEffectiveEpisodes(show);
+  const totalEpisodes = effectiveEpisodes.length;
+  const airedEpisodesList = effectiveEpisodes.filter((ep) => isEpisodeAired(ep, now));
   const airedEpisodes = airedEpisodesList.length;
   const watchedAiredCount = airedEpisodesList.filter((ep) => watchedSet.has(ep.id)).length;
-  const watchedCount = show.episodes.filter((ep) => watchedSet.has(ep.id)).length;
+  const watchedCount = effectiveEpisodes.filter((ep) => watchedSet.has(ep.id)).length;
   const remainingToWatch = Math.max(0, airedEpisodes - watchedAiredCount);
 
   const percentAired =
@@ -122,6 +132,9 @@ export function getComputedWatchTab(
 ): Exclude<WatchlistTab, 'all'> {
   if (show.manualStatus === 'watch_later') {
     return 'watch_later';
+  }
+  if (show.manualStatus === 'stopped') {
+    return 'stopped';
   }
 
   const { remainingToWatch, airedEpisodes } = getShowProgress(show, now);
@@ -255,8 +268,16 @@ export function mapRawShowToTracked(
     };
   };
 
+  const existingSummaryMap = new Map<number, string>();
+  if (existing?.episodes) {
+    for (const ep of existing.episodes) {
+      if (ep.summary) existingSummaryMap.set(ep.id, ep.summary);
+    }
+  }
+
   const normalizedEpisodes: TVMazeEpisode[] = episodes.map((ep) => ({
     ...ep,
+    summary: ep.summary || existingSummaryMap.get(ep.id) || null,
     image: normalizeImg(ep.image)
   }));
 
@@ -276,19 +297,21 @@ export function mapRawShowToTracked(
     rating: raw.rating?.average ?? null,
     manualStatus: existing?.manualStatus ?? manualStatus,
     watchedEpisodeIds: existing?.watchedEpisodeIds ?? [],
+    unwatchedEpisodeIds: existing?.unwatchedEpisodeIds,
     episodes: normalizedEpisodes,
     userRating: existing?.userRating,
     userNotes: existing?.userNotes,
     favorite: existing?.favorite ?? false,
     addedAt: existing?.addedAt ?? Date.now(),
     lastUpdated: Date.now(),
-    lastWatchedAt: existing?.lastWatchedAt
+    lastWatchedAt: existing?.lastWatchedAt,
+    progressUpdatedAt: existing?.progressUpdatedAt
   };
 }
 
 export async function searchShows(query: string): Promise<TVMazeRawShow[]> {
   if (!query.trim()) return [];
-  const res = await fetch(`${BASE_URL}/search/shows?q=${encodeURIComponent(query.trim())}`);
+  const res = await fetchWithRetry(`${BASE_URL}/search/shows?q=${encodeURIComponent(query.trim())}`);
   if (!res.ok) throw new Error(`Search failed: ${res.statusText}`);
   const data: Array<{ score: number; show: TVMazeRawShow }> = await res.json();
   return data.map((item) => {
@@ -308,17 +331,43 @@ export async function fetchShowWithEpisodes(
   existing?: TrackedShow,
   manualStatus: ManualWatchStatus = 'auto'
 ): Promise<TrackedShow> {
-  const res = await fetch(`${BASE_URL}/shows/${showId}?embed=episodes`);
+  const res = await fetchWithRetry(`${BASE_URL}/shows/${showId}?embed=episodes`);
   if (!res.ok) throw new Error(`Failed to load show #${showId}`);
   const raw: TVMazeRawShow = await res.json();
   return mapRawShowToTracked(raw, existing, manualStatus);
+}
+
+export async function refreshShowsWithConcurrency(
+  shows: TrackedShow[],
+  concurrency = 4
+): Promise<TrackedShow[]> {
+  if (shows.length === 0) return [];
+  const results: TrackedShow[] = new Array(shows.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= shows.length) break;
+      const show = shows[idx];
+      try {
+        results[idx] = await fetchShowWithEpisodes(show.id, show, show.manualStatus);
+      } catch {
+        results[idx] = show;
+      }
+    }
+  }
+
+  const workerCount = Math.min(concurrency, shows.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
 }
 
 export async function fetchTodaySchedule(): Promise<
   Array<{ show: TVMazeRawShow; episode: TVMazeEpisode }>
 > {
   const todayStr = new Date().toISOString().split('T')[0];
-  const res = await fetch(`${BASE_URL}/schedule?country=US&date=${todayStr}`);
+  const res = await fetchWithRetry(`${BASE_URL}/schedule?country=US&date=${todayStr}`);
   if (!res.ok) return [];
   const data: Array<TVMazeEpisode & { show: TVMazeRawShow }> = await res.json();
 
@@ -415,7 +464,7 @@ export async function resolveShowFromTVTime(params: {
 }
 
 export async function fetchPopularShows(): Promise<TVMazeRawShow[]> {
-  const res = await fetch(`${BASE_URL}/shows?page=0`);
+  const res = await fetchWithRetry(`${BASE_URL}/shows?page=0`);
   if (!res.ok) return [];
   const data: TVMazeRawShow[] = await res.json();
   return data

@@ -1,9 +1,9 @@
-import JSZip from 'jszip';
 import { TrackedShow, WatchActivityItem } from '../types/tv';
 import {
   resolveShowFromTVTime,
   mapRawShowToTracked,
   isEpisodeAired,
+  isRegularEpisode,
   sortEpisodes
 } from './tvmaze';
 
@@ -489,6 +489,7 @@ export async function parseTVTimeFiles(files: FileList | File[]): Promise<TVTime
     const lowerName = file.name.toLowerCase();
 
     if (lowerName.endsWith('.zip')) {
+      const { default: JSZip } = await import('jszip');
       const zip = await JSZip.loadAsync(file);
       const entries = Object.values(zip.files).filter((z) => !z.dir);
 
@@ -673,7 +674,9 @@ export async function executeTVTimeImport(
       const tracked = mapRawShowToTracked(rawShow, existing, manualStatus);
       const watchedSet = new Set<number>(tracked.watchedEpisodeIds);
       const sortedEps = sortEpisodes(tracked.episodes);
-      const airedEps = sortedEps.filter((ep) => isEpisodeAired(ep, now));
+      const regularSorted = sortedEps.filter(isRegularEpisode);
+      const effectiveSorted = regularSorted.length > 0 ? regularSorted : sortedEps;
+      const airedEps = effectiveSorted.filter((ep) => isEpisodeAired(ep, now));
 
       if (item.markAllAired) {
         for (const ep of airedEps) {

@@ -16,13 +16,17 @@ import { User } from '@supabase/supabase-js';
 import {
   signInWithEmail,
   signUpWithEmail,
-  signOutUser
+  signOutUser,
+  sendPasswordResetEmail,
+  updateUserPassword
 } from '../services/supabase';
 
 interface AuthModalProps {
   user: User | null;
   lastSyncedAt: string | null;
   isSyncing: boolean;
+  isPasswordRecovery?: boolean;
+  onPasswordRecoveryComplete?: () => void;
   onClose: () => void;
   onAuthSuccess: (user: User) => Promise<void>;
   onSignOutSuccess: () => void;
@@ -33,14 +37,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   user,
   lastSyncedAt,
   isSyncing,
+  isPasswordRecovery = false,
+  onPasswordRecoveryComplete,
   onClose,
   onAuthSuccess,
   onSignOutSuccess,
   onManualSync
 }) => {
-  const [authTab, setAuthTab] = useState<'signin' | 'signup'>('signin');
+  const [authTab, setAuthTab] = useState<'signin' | 'signup' | 'reset'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
@@ -49,6 +56,44 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     e.preventDefault();
     setErrorMsg(null);
     setInfoMsg(null);
+
+    if (isPasswordRecovery) {
+      if (newPassword.length < 6) {
+        setErrorMsg('Please enter a new password of at least 6 characters.');
+        return;
+      }
+      setIsSubmitting(true);
+      try {
+        await updateUserPassword(newPassword);
+        setInfoMsg('Password updated! Your account is now signed in.');
+        setNewPassword('');
+        onPasswordRecoveryComplete?.();
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Failed to update password.');
+      } finally {
+        setIsSubmitting(false);
+      }
+      return;
+    }
+
+    if (authTab === 'reset') {
+      if (!email.trim()) {
+        setErrorMsg('Please enter your account email address.');
+        return;
+      }
+      setIsSubmitting(true);
+      try {
+        await sendPasswordResetEmail(email);
+        setInfoMsg(
+          'Password reset link sent! Check your email inbox and click the link to choose a new password.'
+        );
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Could not send password reset email.');
+      } finally {
+        setIsSubmitting(false);
+      }
+      return;
+    }
 
     if (!email.trim() || password.length < 6) {
       setErrorMsg('Please enter a valid email and a password of at least 6 characters.');
@@ -137,7 +182,39 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </div>
           )}
 
-          {user ? (
+          {isPasswordRecovery ? (
+            /* Password Recovery Reset Form */
+            <form onSubmit={handleAuthSubmit} className="space-y-3.5">
+              <p className="text-xs text-zinc-300 leading-relaxed">
+                Enter a new password for your WatchDat account below.
+              </p>
+              <div>
+                <label className="block text-xs font-bold uppercase tracking-wider text-zinc-400 mb-1.5">
+                  New Password
+                </label>
+                <div className="relative">
+                  <Lock className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="At least 6 characters"
+                    minLength={6}
+                    required
+                    className="w-full rounded-xl bg-zinc-900 border border-zinc-800 pl-10 pr-3.5 py-2.5 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-amber-400"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={isSubmitting}
+                className="w-full py-3 rounded-xl bg-amber-400 hover:bg-amber-300 text-zinc-950 font-extrabold text-sm flex items-center justify-center gap-2 shadow-lg transition disabled:opacity-50 cursor-pointer"
+              >
+                {isSubmitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                Save New Password
+              </button>
+            </form>
+          ) : user ? (
             /* Signed-In User Account View */
             <div className="space-y-4">
               <div className="bg-zinc-900/90 border border-emerald-500/30 rounded-2xl p-4 flex items-center justify-between gap-3">
@@ -178,7 +255,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             </div>
           ) : (
-            /* Sign In / Sign Up Form */
+            /* Sign In / Sign Up / Reset Form */
             <div className="space-y-4">
               <div className="flex bg-zinc-900 p-1 rounded-xl border border-zinc-800">
                 <button
@@ -231,23 +308,40 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </div>
                 </div>
 
-                <div>
-                  <label className="block text-xs font-bold uppercase tracking-wider text-zinc-400 mb-1.5">
-                    Password
-                  </label>
-                  <div className="relative">
-                    <Lock className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      type="password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="At least 6 characters"
-                      minLength={6}
-                      required
-                      className="w-full rounded-xl bg-zinc-900 border border-zinc-800 pl-10 pr-3.5 py-2.5 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-amber-400"
-                    />
+                {authTab !== 'reset' && (
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-xs font-bold uppercase tracking-wider text-zinc-400">
+                        Password
+                      </label>
+                      {authTab === 'signin' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthTab('reset');
+                            setErrorMsg(null);
+                            setInfoMsg(null);
+                          }}
+                          className="text-[11px] font-semibold text-amber-400 hover:text-amber-300 cursor-pointer"
+                        >
+                          Forgot password?
+                        </button>
+                      )}
+                    </div>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-zinc-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="At least 6 characters"
+                        minLength={6}
+                        required
+                        className="w-full rounded-xl bg-zinc-900 border border-zinc-800 pl-10 pr-3.5 py-2.5 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
                   </div>
-                </div>
+                )}
 
                 <button
                   type="submit"
@@ -258,13 +352,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     <Loader2 className="w-4 h-4 animate-spin" />
                   ) : authTab === 'signin' ? (
                     <LogIn className="w-4 h-4" />
-                  ) : (
+                  ) : authTab === 'signup' ? (
                     <UserPlus className="w-4 h-4" />
+                  ) : (
+                    <Mail className="w-4 h-4" />
                   )}
                   {authTab === 'signin'
                     ? 'Sign In & Sync Shows'
-                    : 'Create Account'}
+                    : authTab === 'signup'
+                    ? 'Create Account'
+                    : 'Send Password Reset Link'}
                 </button>
+
+                {authTab === 'reset' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuthTab('signin');
+                      setErrorMsg(null);
+                    }}
+                    className="w-full text-center text-xs font-semibold text-zinc-400 hover:text-white cursor-pointer"
+                  >
+                    Back to Sign In
+                  </button>
+                )}
               </form>
             </div>
           )}

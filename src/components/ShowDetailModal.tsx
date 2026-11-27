@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   X,
   Check,
@@ -14,19 +14,22 @@ import {
   Heart,
   ChevronDown,
   ChevronUp,
-  Sparkles
+  Sparkles,
+  PauseCircle
 } from 'lucide-react';
 import { TrackedShow, TVMazeEpisode, ManualWatchStatus } from '../types/tv';
 import {
   formatEpisodeCode,
   stripHtml,
   isEpisodeAired,
+  isRegularEpisode,
   getNextEpisodeToWatch,
   getNextUpcomingEpisode,
   getShowProgress,
   formatAirDateCountdown,
   getEpisodeAirDate
 } from '../services/tvmaze';
+import { useNow } from '../hooks/useNow';
 
 interface ShowDetailModalProps {
   show: TrackedShow;
@@ -40,6 +43,7 @@ interface ShowDetailModalProps {
     updates: Partial<Pick<TrackedShow, 'manualStatus' | 'userRating' | 'userNotes' | 'favorite'>>
   ) => void;
   onRefreshShow: (showId: number) => Promise<void>;
+  onHydrateShowIfNeeded?: (showId: number) => void;
   onRemoveShow: (showId: number) => void;
 }
 
@@ -52,9 +56,10 @@ export const ShowDetailModal: React.FC<ShowDetailModalProps> = ({
   onMarkAllAired,
   onUpdateShowMeta,
   onRefreshShow,
+  onHydrateShowIfNeeded,
   onRemoveShow
 }) => {
-  const now = useMemo(() => new Date(), []);
+  const now = useNow();
   const progress = useMemo(() => getShowProgress(show, now), [show, now]);
   const nextToWatch = useMemo(() => getNextEpisodeToWatch(show, now), [show, now]);
   const nextUpcoming = useMemo(() => getNextUpcomingEpisode(show, now), [show, now]);
@@ -63,16 +68,36 @@ export const ShowDetailModal: React.FC<ShowDetailModalProps> = ({
     [nextUpcoming, now]
   );
 
-  // Extract unique season numbers
+  // Hydrate missing episode synopses automatically when opening a cloud-synced show online
+  const hydratedRef = useRef<Set<number>>(new Set());
+  useEffect(() => {
+    if (!onHydrateShowIfNeeded) return;
+    if (hydratedRef.current.has(show.id)) return;
+    const missingSummaries =
+      show.episodes.length > 0 && show.episodes.every((ep) => !ep.summary);
+    if (missingSummaries && navigator.onLine) {
+      hydratedRef.current.add(show.id);
+      onHydrateShowIfNeeded(show.id);
+    }
+  }, [show.id, show.episodes, onHydrateShowIfNeeded]);
+
+  // Separate regular seasons from specials
+  const regularEpisodes = useMemo(() => show.episodes.filter(isRegularEpisode), [show.episodes]);
+  const specialEpisodes = useMemo(
+    () => (regularEpisodes.length > 0 ? show.episodes.filter((ep) => !isRegularEpisode(ep)) : []),
+    [show.episodes, regularEpisodes]
+  );
+
   const seasons = useMemo(() => {
     const sSet = new Set<number>();
-    for (const ep of show.episodes) {
+    const source = regularEpisodes.length > 0 ? regularEpisodes : show.episodes;
+    for (const ep of source) {
       if (ep.season != null) sSet.add(ep.season);
     }
     return Array.from(sSet).sort((a, b) => a - b);
-  }, [show.episodes]);
+  }, [regularEpisodes, show.episodes]);
 
-  // Default selected season: the season of nextToWatch, or nextUpcoming, or season 1
+  // Default selected season: the season of nextToWatch, or nextUpcoming, or last season
   const initialSeason = useMemo(() => {
     if (nextToWatch) return nextToWatch.season;
     if (nextUpcoming) return nextUpcoming.season;
@@ -87,10 +112,13 @@ export const ShowDetailModal: React.FC<ShowDetailModalProps> = ({
 
   const watchedSet = useMemo(() => new Set(show.watchedEpisodeIds), [show.watchedEpisodeIds]);
 
-  const seasonEpisodes = useMemo(
-    () => show.episodes.filter((ep) => ep.season === selectedSeason),
-    [show.episodes, selectedSeason]
-  );
+  const seasonEpisodes = useMemo(() => {
+    if (selectedSeason === 0 && specialEpisodes.length > 0) {
+      return specialEpisodes;
+    }
+    const source = regularEpisodes.length > 0 ? regularEpisodes : show.episodes;
+    return source.filter((ep) => ep.season === selectedSeason);
+  }, [show.episodes, regularEpisodes, specialEpisodes, selectedSeason]);
 
   const seasonStats = useMemo(() => {
     const total = seasonEpisodes.length;
@@ -113,9 +141,10 @@ export const ShowDetailModal: React.FC<ShowDetailModalProps> = ({
 
   const handleEpisodeCheckClick = (ep: TVMazeEpisode) => {
     const isCurrentlyWatched = watchedSet.has(ep.id);
-    if (!isCurrentlyWatched) {
+    if (!isCurrentlyWatched && (selectedSeason !== 0 || regularEpisodes.length === 0)) {
+      const source = regularEpisodes.length > 0 ? regularEpisodes : show.episodes;
       // Check if there are earlier unwatched aired episodes before this one
-      const earlierUnwatched = show.episodes.filter((other) => {
+      const earlierUnwatched = source.filter((other) => {
         const isBefore =
           other.season < ep.season ||
           (other.season === ep.season && (other.number ?? 0) < (ep.number ?? 0));
@@ -291,7 +320,7 @@ export const ShowDetailModal: React.FC<ShowDetailModalProps> = ({
                 </p>
               )}
 
-              {/* Watch Later Button & Personal Rating Controls */}
+              {/* Watch Later, Stop Watching & Personal Rating Controls */}
               <div className="mt-3 flex flex-wrap items-center gap-2">
                 <button
                   type="button"
@@ -312,8 +341,25 @@ export const ShowDetailModal: React.FC<ShowDetailModalProps> = ({
                     }`}
                   />
                   {show.manualStatus === 'watch_later'
-                    ? 'Saved in Watch Later (Tap to Resume)'
-                    : 'Move to Watch Later'}
+                    ? 'In Watch Later (Tap to Resume)'
+                    : 'Watch Later'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateShowMeta(show.id, {
+                      manualStatus: show.manualStatus === 'stopped' ? 'auto' : 'stopped'
+                    })
+                  }
+                  className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                    show.manualStatus === 'stopped'
+                      ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                      : 'bg-zinc-900/90 border-zinc-700 text-zinc-300 hover:border-rose-500/50 hover:text-rose-300'
+                  }`}
+                >
+                  <PauseCircle className="w-3.5 h-3.5" />
+                  {show.manualStatus === 'stopped' ? 'Stopped (Tap to Resume)' : 'Stop Watching'}
                 </button>
 
                 {/* Personal 5-star rating */}
@@ -507,7 +553,8 @@ export const ShowDetailModal: React.FC<ShowDetailModalProps> = ({
 
             <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1">
               {seasons.map((sNum) => {
-                const epsInSeason = show.episodes.filter((e) => e.season === sNum);
+                const source = regularEpisodes.length > 0 ? regularEpisodes : show.episodes;
+                const epsInSeason = source.filter((e) => e.season === sNum);
                 const watchedInSeason = epsInSeason.filter((e) => watchedSet.has(e.id)).length;
                 const isComplete = epsInSeason.length > 0 && watchedInSeason === epsInSeason.length;
                 const isSelected = selectedSeason === sNum;
@@ -537,14 +584,38 @@ export const ShowDetailModal: React.FC<ShowDetailModalProps> = ({
                   </button>
                 );
               })}
+              {specialEpisodes.length > 0 && (
+                <button
+                  onClick={() => setSelectedSeason(0)}
+                  className={`flex-shrink-0 px-3.5 py-2 rounded-xl text-xs font-semibold border transition flex items-center gap-2 cursor-pointer ${
+                    selectedSeason === 0
+                      ? 'bg-amber-400 text-zinc-950 border-amber-400 shadow-sm'
+                      : 'bg-zinc-900 text-zinc-300 border-zinc-800 hover:border-zinc-700'
+                  }`}
+                >
+                  <span>Specials</span>
+                  <span
+                    className={`text-[10px] px-1.5 py-0.5 rounded-full ${
+                      selectedSeason === 0
+                        ? 'bg-zinc-950/20 text-zinc-950 font-bold'
+                        : 'bg-zinc-800 text-zinc-400'
+                    }`}
+                  >
+                    {specialEpisodes.filter((e) => watchedSet.has(e.id)).length}/
+                    {specialEpisodes.length}
+                  </span>
+                </button>
+              )}
             </div>
           </div>
 
           {/* Selected Season Header & Bulk Toggle */}
           <div className="flex items-center justify-between bg-zinc-900/60 border border-zinc-800/80 rounded-xl px-4 py-2.5">
             <div className="text-xs text-zinc-300">
-              <strong className="text-white">Season {selectedSeason}</strong> •{' '}
-              {seasonStats.watched} of {seasonStats.total} episodes watched
+              <strong className="text-white">
+                {selectedSeason === 0 ? 'Specials' : `Season ${selectedSeason}`}
+              </strong>{' '}
+              • {seasonStats.watched} of {seasonStats.total} episodes watched
             </div>
             <button
               onClick={() =>
